@@ -59,7 +59,7 @@ jobs:
           ONEAPI_DEVICE_SELECTOR=level_zero:gpu "$W/build/strata-nemochonk" --spills | tee "$W/spills.log"
           grep -E "SPILL SUMMARY.*with_spills=0 worst_spill_bytes=0" "$W/spills.log"
 
-          g++ -O3 -std=c++20 -pthread \
+          g++ -O3 -std=c++20 -pthread -no-pie \
             -Iengine/src/nemochonk -Iengine/third_party/zstd-dec -Iengine/third_party/zstd-dec/common \
             .github/ci/ncsy_b70/repack_s4.cpp engine/src/nemochonk/ncx/ncx_pack.cpp "$W/build/libncsy_zstd.a" \
             -o "$W/build/repack_s4"
