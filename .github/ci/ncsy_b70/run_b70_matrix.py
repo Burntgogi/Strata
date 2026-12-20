@@ -50,6 +50,9 @@ def ensure_pack(filename: str, work_dir: str, need_gb: float) -> tuple[str | Non
     return dst, True
 
 
+SUMMARY_LINES: list[str] = []
+
+
 def run_cmd(label: str, cmd: list[str], extra_env: dict[str, str] | None = None, timeout: int = 900) -> tuple[int, str]:
     env = os.environ.copy()
     env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")
@@ -62,6 +65,16 @@ def run_cmd(label: str, cmd: list[str], extra_env: dict[str, str] | None = None,
     dt = time.time() - t0
     print(p.stdout, flush=True)
     print(f"---- {label} rc={p.returncode} elapsed={dt:.1f}s ----", flush=True)
+    for ln in p.stdout.splitlines():
+        if (
+            ln.startswith("SPEED ")
+            or ln.startswith("SPEC ")
+            or "pp-pool" in ln
+            or "tier-pool" in ln
+            or "experts:" in ln
+            or "tok/s" in ln
+        ):
+            SUMMARY_LINES.append(f"[{label}] {ln.strip()}")
     return p.returncode, p.stdout
 
 
@@ -273,6 +286,9 @@ def main() -> int:
         if ultra_dl and os.path.isfile(ultra):
             os.remove(ultra)
 
+    print("\n==================== SUMMARY ====================", flush=True)
+    for ln in SUMMARY_LINES:
+        print(ln, flush=True)
     print(f"\n==== FINAL MATRIX STATUS: {'ALL PASS' if all_ok else 'FAILED'} ====", flush=True)
     return 0 if all_ok else 1
 
