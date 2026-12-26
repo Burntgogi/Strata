@@ -1143,7 +1143,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // reused - in place, a checkpoint, or a kept conversation), prompt_piece (the next tokens of the rest read: one
     // conversation reads it in one piece, --parallel with STRATA_DS4_READ_PIECES a piece at a time with the other
     // conversations' tokens between) and prompt_end (the state's checkpoints)
-    const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
+    const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P,
+                                  bool allow_auto_tail = true) -> bool {
         const double t0 = now_ms();
         P.t0 = t0;
         std::vector<Pic>& pics = P.pics;
@@ -1214,6 +1215,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             else m.reset();
         }
         if (took || from == 0) held.clear();   // (a slot is text only: the state that comes back holds no pictures)
+        else held.erase(std::remove_if(held.begin(), held.end(),
+                                       [from](const Pic& q) { return (size_t) q.start + q.len > from; }),
+                        held.end());
         if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
             std::printf("ERR%s the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", tag.c_str(),
                         r.ids.size(), r.max_new, (long long) m.max_context());
@@ -1279,8 +1283,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         int64_t& tail_at = P.tail_at;
         tail_at = -1;
         P.ms_main = P.ms_tail = 0.0;
+        std::vector<int64_t> asked;
+        long long shared = -1;
         if (m.marks_cap() > 0) {
-            std::vector<int64_t> asked = r.marks;
+            asked = r.marks;
             if (r.tail > (long long) from && r.tail < (long long) total - 1) {
                 const bool was = tail_cost.costly();
                 if (!tail_auto || tail_cost.keep()) {
@@ -1298,19 +1304,26 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     said_off = true;
                 }
             }
-            const long long shared = r.shared >= 0 ? r.shared : (r.pin >= 256 ? r.pin : -1);
-            if (!asked.empty() || shared >= 0) {
-                std::vector<std::pair<int64_t, int64_t>> spans;
-                for (const Pic& q : pics) spans.push_back({q.start, (int64_t) q.len});
-                cuts = strata::ds4::mark_plan(asked, shared, (int64_t) from, (int64_t) total, m.marks_cap(), 16, spans);
-            }
+            shared = r.shared >= 0 ? r.shared : (r.pin >= 256 ? r.pin : -1);
         }
+        std::vector<std::pair<int64_t, int64_t>> spans;
+        for (const Pic& q : pics) spans.push_back({q.start, (int64_t) q.len});
+        static const bool last_window_env = std::getenv("DS4_LAST_WINDOW") != nullptr;
+        static const bool prefix_stop_env = std::getenv("STRATA_DS4_PREFIX_STOP") != nullptr;
+        static const int64_t min_auto_read = strata::ds4::auto_tail_min_read(
+            std::getenv("DS4_CHUNK_MIN"), std::getenv("DS4_PICK_MIN"), std::getenv("DS4_PICK"));
+        const strata::ds4::PromptMarkPlan mp = strata::ds4::plan_prompt_marks(
+            asked, (int64_t) shared, (int64_t) from, (int64_t) total, m.marks_cap(), (int64_t) m.feed_unit(),
+            allow_auto_tail, last_window_env, prefix_stop_env, spans,
+            [&](int n, const std::vector<int64_t>& rel) { return m.marks_inside(n, rel); }, min_auto_read);
+        cuts = mp.cuts;
         // a STOP while the prompt is read ends it there (the engine's run of chunks at a layer or chunk, windows between
-        // feeds, --parallel's between pieces) and goes back to the state before this prompt - kept here first, in
-        // checkpoint 1, which the prompt's own end overwrites as before - so the next request still shares the
-        // conversation up to it
-        if (from > 0 && from < total) m.checkpoint(1);
+        // feeds, --parallel's between pieces) and goes back to the state before this prompt - kept here in dedicated
+        // checkpoint 1 so an explicit mark reached before STOP cannot evict it even with STRATA_DS4_RESTORE_POINTS=1.
+        // Keeping `from` in mk as well preserves this turn boundary after `feed_mark` overwrites checkpoint 1 at total - 1.
+        if (mp.keep_ck1_from) m.checkpoint(1);
         if (!cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[next_cut++].shared);   // (the state as it is)
+        if (mp.persist_from) m.mark(false);
         P.from = from;
         P.done = from;
         P.next_pp = from + 64;
@@ -1967,7 +1980,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             seq_used[(size_t) best] = ++use_clock;
             if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
             const long long rid = r.rid;
-            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
+            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P, !read_pieces)) {
                 in.forget(rid);
                 return;
             }
