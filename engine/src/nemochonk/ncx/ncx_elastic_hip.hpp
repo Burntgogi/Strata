@@ -145,6 +145,7 @@ public:
         if (flush_pending_) {
             if (defer_flush && !do_memset) *defer_flush = true;
             else if (flush_tlb()) mark_flushed();
+            else return false;  // Never memset or publish a remap before the flush succeeds.
         }
         if (do_memset) { hipMemset(base_ + prev_mapped * chunk_size(), 0, (mapped_ - prev_mapped) * chunk_size()); hipDeviceSynchronize(); }
         return ok;
