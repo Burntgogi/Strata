@@ -987,7 +987,7 @@ struct Engine {
         }
         if (need_flush) {
             if (!ncx::ElasticBuf::flush_tlb()) {
-                std::fprintf(stderr, "elastic KV: cannot flush remapped memory for %d tokens\n", upto_m);
+                std::fprintf(stderr, "elastic KV: cannot flush GPU TLB after remap for %d tokens\n", upto_m);
                 std::exit(2);
             }
             for (auto& b : ekv) b.mark_flushed();
