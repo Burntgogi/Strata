@@ -242,6 +242,9 @@ function thinkingForFamily(v, family = health && health.family) {
   if (family === "inkling2") return v === "max" ? "high" : (v || "low");     // the model's own levels: none (0), low (0.2), medium (0.7), high (0.9)
   return v === "max" ? "high" : (v || "high");
 }
+function thinkingSelection(s, family = typeof health === "undefined" ? null : health?.family) {
+  return family === "muse" ? (s.museThinking || s.thinking || "max") : s.thinking;
+}
 function syncThinkingUI() {
   const fam = health && health.family;
   const isHy4 = fam === "hy4";
@@ -283,16 +286,16 @@ async function loadHealth() {
     const result = await r.json();
     if (request !== healthEpoch || authBlocked) return;
     if (!result || typeof result !== "object" || result.error) throw new Error("No model information");
+    const previousFamily = health?.family;
     health = {...result, model:result.model || "strata"};
     // Inkling-2-Mini: a page that never saved a thinking level starts at the server's own default level (low), not at the Qwen default (high)
     if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
-    // Muse-Glimmer: default to max/xhigh (Reasoning strength 512) until the user explicitly chooses a level for muse
-    if (health.family === "muse" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).museThinkingExplicit) settings.thinking = "max";
     renderEmptyChat();
     syncThinkingUI();
     if (!$("scrim").hidden) {
       // A late family change can hide the previously checked radio. Keep a visible tab stop.
-      const current = thinkingForFamily(segValue("s-thinking") || settings.thinking);
+      const museSwitch = previousFamily !== health.family && (previousFamily === "muse" || health.family === "muse");
+      const current = thinkingForFamily((museSwitch ? null : segValue("s-thinking")) || thinkingSelection(settings));
       for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === current));
       $("esp-row").hidden = !projectionLoaded();
       outputs();
@@ -1442,7 +1445,8 @@ function samplingUntouched(s) {
   const t = +s.temperature;
   return t === DEFAULTS.temperature && +s.top_p === DEFAULTS.top_p && +s.top_k === DEFAULTS.top_k;
 }
-let settings = {...DEFAULTS, ...store.get("sampling", {})};
+const savedSampling = store.get("sampling", {}) || {};
+let settings = {...DEFAULTS, ...savedSampling, museThinking: thinkingSelection(savedSampling, "muse")};
 // Only unversioned settings can contain the old automatic 0.6 default.
 if (!settings.samplingVersion && +settings.temperature === OLD_DEFAULT_TEMPERATURE &&
     samplingUntouched({...settings, temperature:DEFAULTS.temperature})) settings.temperature = DEFAULTS.temperature;
@@ -1996,7 +2000,7 @@ async function generateReply(opts = {}) {
   const body = {model: health.model, messages: finishing ? finishMessages(m) : apiMessages(), stream: true,
                 reasoning_effort: finishing ? "none" : settings.thinking};
   if (!finishing) {
-    const tf = thinkingForFamily(settings.thinking);
+    const tf = thinkingForFamily(health?.family === "muse" ? thinkingSelection(settings) : settings.thinking);
     body.reasoning_effort = (health && health.family === "muse" && tf === "max") ? "xhigh" : tf;
   }
   if (!(settings.temperature > 0)) {
@@ -2538,7 +2542,7 @@ const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
 function loadDrawer(s = settings) {
   syncThinkingUI();
-  const curThink = thinkingForFamily(s.thinking);
+  const curThink = thinkingForFamily(thinkingSelection(s));
   for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === curThink));
   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
   $("s-max").value = s.max; $("s-seed").value = s.seed;
@@ -2570,12 +2574,12 @@ async function loadShared() {
 }
 function sharedDefaults(s) {
   const fam = typeof health !== "undefined" && health ? health.family : null;
+  const muse = fam === "muse" ? thinkingForFamily(thinkingSelection(s, fam), fam) : null;
   const eff = fam === "hy4"
     ? (s.thinking === "none" || s.thinking === "no_think" || s.thinking === "off" ? "none"
        : (s.thinking === "max" || s.thinking === "xhigh") ? "max" : "high")
-    : fam === "muse"
-      ? ((s.thinking === "none" || s.thinking === "off" || s.thinking === "low") ? "low"
-         : (s.thinking === "medium" || s.thinking === "high") ? s.thinking : "xhigh")
+    : muse
+      ? (muse === "max" ? "xhigh" : muse)
       : (s.thinking === "max" ? "high" : s.thinking);
   const d = {reasoning_effort: eff};
   if (!(+s.temperature > 0)) d.temperature = 0;
@@ -2646,14 +2650,16 @@ for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
 for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit"]) {
   $(id).onclick = () => $(id).setAttribute("aria-checked", String($(id).getAttribute("aria-checked") !== "true"));
 }
-$("s-reset").onclick = () => loadDrawer((health && health.family === "muse") ? {...DEFAULTS, thinking: "max"} : DEFAULTS);
+$("s-reset").onclick = () => loadDrawer({...DEFAULTS, museThinking: "max"});
 $("s-apply").onclick = async () => {
   if (chatsLoading || !$("s-max").reportValidity() || !$("s-seed").reportValidity()) return;
   const prev = settings;
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
-  settings = {thinking: segValue("s-thinking") || (health && health.family === "muse" ? "max" : "high"), temperature: +$("s-temp").value, top_p: +$("s-topp").value,
-              museThinkingExplicit: (health && health.family === "muse") ? true : !!settings.museThinkingExplicit,
+  const muse = health?.family === "muse";
+  const thinking = segValue("s-thinking");
+  settings = {thinking: muse ? prev.thinking : (thinking || "high"), temperature: +$("s-temp").value, top_p: +$("s-topp").value,
+              museThinking: muse ? (thinking || "max") : prev.museThinking,
               top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),

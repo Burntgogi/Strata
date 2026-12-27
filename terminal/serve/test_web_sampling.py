@@ -29,14 +29,14 @@ class WebSampling(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         src = APP.read_text(encoding="utf-8")
-        cls.defaults = slice_between(src, "const DEFAULTS", "let settings")
+        cls.defaults = slice_between(src, "const DEFAULTS", "const savedSampling")
         cls.thinking = slice_between(src, "function thinkingForFamily", "// the texts that depend")
         cls.shared = slice_between(src, "function sharedDefaults", "async function saveShared")
         cls.body = slice_between(src, "  if (!(settings.temperature > 0)) {", "  if (settings.seed)")
         cls.effort_body = slice_between(src, "  if (!finishing) {", "  if (!(settings.temperature > 0)) {")
 
     def run_js(self, settings: dict, pieces: str):
-        js = (self.defaults + "function projectionLoaded() { return false; }\n" + self.shared +
+        js = (self.defaults + "function projectionLoaded() { return false; }\n" + self.thinking + self.shared +
               f"\nconst settings = {json.dumps(settings)};\nconst body = {{}};\n{pieces}\n"
               "console.log(JSON.stringify({body, shared: sharedDefaults(settings)}));")
         out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=30)
@@ -111,6 +111,20 @@ class WebSampling(unittest.TestCase):
         self.assertEqual(res["sharedLow"], {"reasoning_effort": "low"})
         self.assertEqual(res["qwenMax"], "high")
         self.assertEqual(res["hy4Max"], "max")
+
+    def test_muse_preserves_saved_effort_across_other_families(self):
+        settings = {"thinking": "medium", "museThinking": "low", "temperature": 1.0, "top_p": 0.95, "top_k": 20}
+        for family, expected in [("muse", "low"), ("qwen", "medium"), ("muse", "low")]:
+            with self.subTest(family=family):
+                r = self.run_js(settings, f"const health = {{family: '{family}'}};\nconst finishing = false;\n{self.effort_body}")
+                self.assertEqual(r["body"]["reasoning_effort"], expected)
+                self.assertEqual(r["shared"]["reasoning_effort"], expected)
+        for saved, expected in [({}, "xhigh"), ({"thinking": "low"}, "low"), ({"thinking": "medium"}, "medium"), ({"thinking": "high"}, "high")]:
+            with self.subTest(saved=saved):
+                r = self.run_js({"temperature": 1.0, "top_p": 0.95, "top_k": 20, **saved},
+                                f"const health = {{family: 'muse'}};\nconst finishing = false;\n{self.effort_body}")
+                self.assertEqual(r["body"]["reasoning_effort"], expected)
+                self.assertEqual(r["shared"]["reasoning_effort"], expected)
 
 
 if __name__ == "__main__":
