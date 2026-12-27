@@ -7360,6 +7360,20 @@ class SilentEngine(unittest.TestCase):
                 f.write(b"strata serve: new hang (issue #29)\n")
             self.assertIn("new hang", engine.death_note())
 
+    def test_death_note_after_log_truncation(self):
+        engine = self.bare(0.3)
+        engine.proc.poll.return_value = 2
+        with tempfile.TemporaryDirectory() as d:
+            engine.log_path = os.path.join(d, "e.log")
+            with open(engine.log_path, "wb") as f:
+                f.write(b"strata serve: old hang (issue #29)\n" * 10)
+                engine.log_start = f.tell()
+            # No output since startup. The previous process's last line is still there.
+            self.assertNotIn("old hang", engine.death_note())
+            with open(engine.log_path, "wb") as f:
+                f.write(b"strata serve: new hang (issue #29)\n")
+            self.assertIn("new hang", engine.death_note())
+
     def test_death_note_finds_the_watchdog_line_under_a_long_trace(self):
         # #1705: STRATA_VERIFY_TRACE dumps (~30 KB) after the watchdog's line must not hide it
         import tempfile
