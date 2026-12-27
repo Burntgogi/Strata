@@ -685,7 +685,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(cfg.vision){if(cfg.vision_tokens!=null)cfg.vision={...cfg.vision,max_tokens:cfg.vision_tokens};if(cfg.vision_min_tokens!=null)cfg.vision={...cfg.vision,min_tokens:cfg.vision_min_tokens};}cfg.mcp={...(cfg.mcp??{}),...(cfg.mcp_timeout_s!=null?{timeout_s:cfg.mcp_timeout_s}:{}),...(cfg.mcp_max_rounds!=null?{max_rounds:cfg.mcp_max_rounds}:{}),...(cfg.mcp_max_result_chars!=null?{max_result_chars:cfg.mcp_max_result_chars}:{})};
   /* The model's own choices win over what setup wrote into the arguments: "Draft layer (MTP)" off leaves --mtp out of every start, and a picture reading that is off leaves --vision out (setup writes both again whenever it runs; the saved settings are applied here, on every load). */
   if((cfg.mtp===false||cfg.drafting==='off')&&Array.isArray(cfg.args))cfg.args=withoutDraftLayer(cfg.args);
-  if(isHy4Gguf(cfg)&&hy4GgufDraftingOff(cfg)&&Array.isArray(cfg.args))cfg.args=withoutHy4GgufDrafting(cfg.args);
+  if(isHy4Gguf(cfg)&&hy4GgufDraftingOff(cfg)&&Array.isArray(cfg.args)){
+   cfg.args=withoutHy4GgufDrafting(cfg.args);
+   // The server reapplies user_args. Filter the launch copy too, leaving the saved profile intact.
+   if(Array.isArray(cfg[USER_KEY]))cfg[USER_KEY]=withoutHy4GgufDrafting(cfg[USER_KEY]);
+  }
   /* The Qwen engine's --vision stands alone, so it goes (with a picture word after it, if an older file has one); Hy4-Flash & Inkling-2-Mini pass --vision <shard.strata> directly in args and keep it unless pictures are turned off. */
   if(isNativeStrata(cfg)){if((noReader||args.vision==='no'||(args.vision===undefined&&config.ui_vision_enabled===false))&&Array.isArray(cfg.args))cfg.args=withoutNativeStrataVision(cfg,cfg.args);}
   else if(!cfg.vision&&Array.isArray(cfg.args))cfg.args=withoutVisionFlag(cfg.args);

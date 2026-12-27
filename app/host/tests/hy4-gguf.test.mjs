@@ -160,7 +160,10 @@ test('the host sets up a GGUF build with the engine step, no Qwen draft plan, an
   assert.match(control, /\(!isHy4Family\(args\.family\)\|\|isHy4GgufModel\(args\.model\)\)&&!isInklingFamily/);
   assert.match(control, /args\.contextChosen===true\?\{\}:\{context:undefined\}/);
   assert.match(control, /isHy4Gguf\(readJson\(configFile\)\)\)return null/);
-  assert.match(control, /isHy4Gguf\(cfg\)&&hy4GgufDraftingOff\(cfg\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutHy4GgufDrafting\(cfg\.args\)/);
+  const off = control.match(/isHy4Gguf\(cfg\)&&hy4GgufDraftingOff\(cfg\)&&Array\.isArray\(cfg\.args\)\)\{([^}]+)\}/);
+  assert.ok(off);
+  assert.match(off[1], /cfg\.args=withoutHy4GgufDrafting\(cfg\.args\)/);
+  assert.match(off[1], /cfg\[USER_KEY\]=withoutHy4GgufDrafting\(cfg\[USER_KEY\]\)/);
   assert.match(src('server/native-settings.mjs'), /arch==='hy4flash'\|\|arch==='hy4-flash'/);
 });
 
