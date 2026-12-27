@@ -6,6 +6,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 
 
 def run(command):
@@ -22,17 +23,25 @@ def run(command):
             print(line, file=proc.stdin, flush=True)
 
         def wait(prefix, timeout=60):
-            while True:
-                line = lines.get(timeout=timeout)
+            deadline = time.monotonic() + timeout
+            while (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    line = lines.get(timeout=remaining)
+                except queue.Empty:
+                    break
                 if line is None:
                     raise RuntimeError("engine exited waiting for " + prefix)
                 if line.startswith(prefix):
                     return line
-                if line.startswith(("ERR ", "BDONE ", "BADM ")):
+                if line.startswith(("ERR ", "BDONE ", "BADM ", "RID ")):
                     raise AssertionError(f"waiting for {prefix}, got {line}")
+            raise TimeoutError(f"timed out waiting for {prefix}")
 
-        def admit(slot, rid=""):
-            send(f"BGEN {slot} 256 ignore_eos=1{rid} 11,12")
+        def admit(slot, rid=None):
+            tag = "" if rid is None else f" rid={rid}"
+            send(f"BGEN {slot} 256 ignore_eos=1{tag} 11,12")
+            if rid is not None:
+                wait(f"RID {rid} {slot}")
             wait(f"BADM {slot} 1")
 
         def refuse():
@@ -54,18 +63,18 @@ def run(command):
             refuse()
             send("BSTOP 0")
             finish(0, "cancel")
-            wait("BT 1 ")
+            print(wait("BT 1 "))
             send("BSTOP 1")
             finish(1, "cancel")
 
             # A rejected legacy caller cannot acquire a tagged owner's stop target.
-            admit(0, " rid=1")
+            admit(0, rid=1)
             refuse()
             send("BSTOP 0")
             finish(0, "length")
 
             # Reusing the slot after completion should still allow ordinary stops.
-            admit(0, " rid=2")
+            admit(0, rid=2)
             send("BSTOP 0")
             finish(0, "cancel")
             send("QUIT")
