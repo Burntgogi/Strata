@@ -8401,13 +8401,20 @@ class Service:
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
                                 and not cancel.is_set() and not repeated and not looped
                                 and parser.state != "reasoning" and not getattr(parser, "reasoning_now", False)
-                                and (stops is None or (stops.hit is None and not stops.held))):
+                                and (stops is None or stops.hit is None)):
                             # (a): the model stopped (a request with tools).  Read the rest of its output here, as the
                             # end would: a call that is whole there goes out as one; when the reply ends in tool-call
                             # markup that is no call (held back, not sent), it is written again once
                             for ev in cut(parser.finish("stop")):
                                 yield "event", ev
                             parser_done = True
+                            if stops is not None and stops.hit is not None:
+                                break
+                            if stops is not None and stops.held:
+                                # The model stopped before the stop string matched. Its prefix can close a rejected call.
+                                for ev in hold.push([Event("content", stops.flush(), rejected_at=rejected_at)]):
+                                    yield "event", ev
+                                rejected_at = None
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
                             if dead is not None:
                                 names = [x for x in markup_names(hold.text) if x not in declared]

@@ -341,6 +341,16 @@ class ServerRetry(unittest.TestCase):
         self.assertEqual(calls, ["read"])
         self.assertEqual(len(self.engine.prompts), 2)
 
+    def test_stop_prefix_at_the_end_of_a_rejected_call(self):
+        self.start(["</think>Checking." + call("psh", command="example"), call("read", file_path="a.txt")])
+        self.svc.family = "qwen4"
+        # The model stops without the X. The closing tag still belongs to the rejected call.
+        choice = self.chat(stop=["</tool_call>X"])["choices"][0]
+        self.assertEqual(choice["message"]["content"], "Checking.")
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual([c["function"]["name"] for c in choice["message"]["tool_calls"]], ["read"])
+        self.assertEqual(len(self.engine.prompts), 2)
+
     def test_streamed_markup_never_reaches_the_client_when_the_retry_calls(self):
         self.start(["</think>\n\nChecking.\n" + call("Bash", command="ls"), call("pwsh", command="ls")])
         raw = self.chat(stream=True)
