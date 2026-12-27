@@ -10,11 +10,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from serve import qwen4_kind as K  # noqa: E402
+from serve import server  # noqa: E402
 from strata_control import qwen4_family as F  # noqa: E402
 
 
@@ -58,6 +60,34 @@ class DraftLayer(unittest.TestCase):
             shutil.rmtree(g.rt)                                              # the whole runtime folder gone
             out, said = run(g.cfg, g.args)
             self.assertNotIn("--mtp", out)
+
+    def test_gguf_duplicate_draft_vocabs_follow_the_active_sidecar(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            g = Gguf(root)
+            flag = "--mtp-draft-vocab"
+            first = root / "first vocab.bin"
+            first.touch()
+            last = str(root / "last vocab.bin")  # the engine checks the path
+            choices = [flag, str(first), flag, last]
+            dense = g.rt / "dense.bin"
+            for drafting in ("off", "mtp"):
+                for sidecar in ("active", "disabled", "missing dense.bin", "no sidecar key", "unsupported engine"):
+                    with self.subTest(drafting=drafting, sidecar=sidecar):
+                        cfg = dict(g.cfg, arch=K.ARCH, drafting=drafting, user_args=choices)
+                        dense.touch()
+                        if sidecar == "disabled":
+                            cfg[F.MTP_MODE_KEY] = "off"
+                        elif sidecar == "missing dense.bin":
+                            dense.unlink()
+                        elif sidecar == "no sidecar key":
+                            del cfg[F.MTP_CONFIG_KEY]
+                        mtp = "0" if sidecar == "unsupported engine" else "1"
+                        with mock.patch.object(K, "probe", return_value={"mtp": mtp, "images": "1"}):
+                            args = server.engine_args(cfg, str(root / "strata.exe"), announce=False)
+                        self.assertEqual("--mtp" in args, sidecar == "active")
+                        expected = [last] if sidecar == "active" else []
+                        self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == flag], expected)
 
     def test_a_mac_tier_needs_the_converted_gguf_beside_the_runtime_folder(self):
         with tempfile.TemporaryDirectory() as d:

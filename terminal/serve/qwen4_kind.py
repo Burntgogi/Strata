@@ -336,6 +336,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
     build = qwen4_family.build_of_config(cfg, args)                         # (#8403: the file the start names says the build when the config's model_name is a name of the person's)
     be = str(cfg.get("backend") or "cuda").lower()
+    gguf = qwen4_family.is_gguf_build(build)
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
     # a config that is not converted is on the route its setup chose (the route rule judges a fresh install; it is never applied to a saved start): the one-time move rewrites a q4-lite config, no switch does (0.2.34)
     renv = qwen4_family.saved_route_env(cfg, args)                         # the route this saved config is ON (never the fresh-install rule: a q4-lite config not moved yet still reads pictures with `--vision <file>`)
@@ -346,7 +347,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         # R9700-DEC: a hip main config 0.2.33 wrote without --kv-grow, started where the hip route keeps it (qwen4_family.hip_main_kv_grow): the flag comes back
         i = args.index("--prefill") if "--prefill" in args else len(args)
         args = args[:i] + ["--kv-grow"] + args[i:]
-    elif not main_conv and qwen4_family.is_gguf_build(build) and "--kv-grow" not in args and qwen4_family.gguf_kv_grow(be):
+    elif not main_conv and gguf and "--kv-grow" not in args and qwen4_family.gguf_kv_grow(be):
         # R9700-DEC: a GGUF config written before the GGUF builds grew their K/V (qwen4_family.gguf_kv_grow): the K/V grows on the card instead of streaming to RAM
         # Never strip --kv-resident when multi-slot (--batch / parallel >= 2) is requested, because the engine disables --kv-grow under --batch!
         is_multi_slot = ("--batch" in args) or (int(cfg.get("parallel") or 1) >= 2)
@@ -398,7 +399,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     if df2_active:
         mtp = None
     if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
-        gone = qwen4_family.mtp_files_missing(mtp, gguf=qwen4_family.is_gguf_build(build), metal=metal or be == "metal", main=main_conv)       # the Metal engine reads mtp-q2_0.gguf beside the runtime folder; main-route tiers read <rt>/{dense.bin,dense.txt,experts.txt} + strata_file
+        gone = qwen4_family.mtp_files_missing(mtp, gguf=gguf, metal=metal or be == "metal", main=main_conv)       # the Metal engine reads mtp-q2_0.gguf beside the runtime folder; main-route tiers read <rt>/{dense.bin,dense.txt,experts.txt} + strata_file
         if gone:                                                        # a derived file setup marked done is not there any more (deleted, cleaned, moved): the optional layer is left out, the model starts
             if announce:
                 print(f"[strata] Qwen4-35B-A3B: {MAC_NO_DRAFT_NOTE if be == 'metal' else MISSING_MTP_NOTE}", flush=True)
@@ -423,12 +424,12 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         mtp = None
         if had and announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_MTP_NOTE}", flush=True)
+    vocab_flag = "--mtp-draft-vocab"
     if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
         if info is not None and str(info.get("mtp", "1")) == "0":
             if announce:
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
-            gguf = qwen4_family.is_gguf_build(build)
             if gguf or main_conv:                                       # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec
                 args = _without(args, ("--spec", "--spec-long-ctx", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
@@ -455,25 +456,28 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
-            # The person's own token subset file, taken out with the MTP flags by "drafting": "off" (#8752): it wins over the config's subset name and the default below. The Metal engine has no such option.
-            if gguf and be != "metal" and "--mtp-draft-vocab" not in args:
-                from strata_control import user_args
-                own = [g for g in user_args.groups(user_args.capture(cfg)) if g[0] == "--mtp-draft-vocab" and len(g) == 2]
-                if own:
-                    args += own[-1]
-            if "--mtp-draft-vocab" not in args:
+            # Generic drafting may have dropped the person's token subset (#8752) or kept several copies.
+            if gguf and be != "metal":
+                own = [g for g in user_args.groups(user_args.capture(cfg)) if g[0] == vocab_flag and len(g) == 2]
+                if not own:
+                    own = [g for g in user_args.groups(args) if g[0] == vocab_flag and len(g) == 2]
+                if own or vocab_flag in args:
+                    args = user_args.set_flag(args, vocab_flag, own[-1][1] if own else None)
+            if vocab_flag not in args:
                 from strata_control import drafting                                 # the drafter's token subset, named by the config (qwen4_draft_vocab) or resolved as a DFlash2 start resolves it
                 choice = cfg.get(qwen4_family.MTP_DRAFT_VOCAB_CONFIG_KEY)          # the config's subset name (en | latin | cjk | ...), if any
                 vocab = drafting.shipped_vocab(choice) if isinstance(choice, str) and choice in drafting.VOCAB_FILES else None
                 if vocab is not None and vocab.is_file():                           # the shipped subset the config names
-                    args += ["--mtp-draft-vocab", str(vocab)]
+                    args += [vocab_flag, str(vocab)]
                 elif "--mtp-q4" in args and args[args.index("--mtp-q4") + 1] in ("head", "all"):
                     vocab = drafting.vocab_path(args)                               # the subset the Q4_0 head reads: the same resolution a DFlash2 start uses
                     if vocab is not None:
-                        args += ["--mtp-draft-vocab", str(vocab)]
+                        args += [vocab_flag, str(vocab)]
             from serve import kqp_default
             if had_batch_mtp and "--batch-mtp" not in args and kqp_default.batch_mtp_keep(cfg, args):   # 0.2.34 X4: parallel 2 or more with STRATA_KQP_PARALLEL (the person's, any place they set it); a single chat never goes through the batch code (serve/kqp_default.py)
                 args.append("--batch-mtp")
+    if gguf and be != "metal" and not df2_active and "--mtp" not in args and vocab_flag in args:
+        args = _without(args, (vocab_flag,))  # DFlash2 can use a vocabulary without loading the MTP layer.
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
     if not qwen4_family.loop_ready(build, backend, env=main_env_override):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
