@@ -55,7 +55,7 @@ static SampleOptions to_sample_options(const WireSampleOptions& w) noexcept {
 
 /// STOP, BSTOP <slot> and BYIELD <slot> are never queued: they act on the request whose line came before them (STOP: the latest one;
 /// BSTOP: the slot's latest BGEN; BYIELD: the latest request, when it reads solo or into that slot) and are dropped when that one is
-/// over. So none of them can reach, or be answered to, another client's request.
+/// over. A busy refusal between two untagged BGENs restores the legacy slot target for subsequent BSTOP only.
 class Lines {
 public:
     static std::shared_ptr<Lines> start() {
@@ -93,6 +93,15 @@ public:
         live_.erase(seq);
         ended_.erase(seq);
         yield_.erase(seq);
+    }
+    // A legacy caller still owns the slot after a busy error. Leave any newer queued
+    // request in place and never transfer a stop already received for the refused line.
+    void legacy_busy(int slot, uint64_t refused, uint64_t active) {
+        std::lock_guard<std::mutex> lk(m_);
+        auto it = slot_last_.find(slot);
+        if (it != slot_last_.end() && it->second == refused && live_.count(active)) {
+            it->second = active;
+        }
     }
     void take(const std::string& line) {
         std::lock_guard<std::mutex> lk(m_);
@@ -370,6 +379,7 @@ bool is_strict_json_number(const std::string& s) {
 
 struct ServeBatchSlot {
     bool active = false;
+    bool has_rid = false;
     bool ignore_eos = false;
     int max_new = 0;
     int generated = 0;
@@ -510,7 +520,10 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 std::fflush(stdout);
                 continue;
             }
-            if (slots[static_cast<size_t>(bg.slot)].active) {
+            const auto& owner = slots[static_cast<size_t>(bg.slot)];
+            if (owner.active) {
+                // Restore before publishing the refusal, so an immediate BSTOP sees the owner.
+                if (rid < 0 && !owner.has_rid) in->legacy_busy(bg.slot, seq, owner.seq);
                 std::printf("ERR BGEN: slot %d busy\n", bg.slot);
                 std::fflush(stdout);
                 continue;
@@ -577,6 +590,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 } else {
                     auto& st = slots[static_cast<size_t>(bg.slot)];
                     st.active = true;
+                    st.has_rid = rid >= 0;
                     st.ignore_eos = r.ignore_eos;
                     st.max_new = r.max_new;
                     st.generated = 1;
