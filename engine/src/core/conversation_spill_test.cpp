@@ -1012,6 +1012,95 @@ int main() {
         sp.close();
         fs::remove_all(croot, ec);
     }
+    {   // A replacement must preserve the recoverable snapshot while the disk floor is enforced.
+        enum class Scenario { below_floor, unknown_space, shrinking_space, rename_error, tight_space, replace, keep };
+        const struct {
+            Scenario scenario;
+            const char* name;
+            SessionError error;
+            int probes;
+            bool reaches_rename;
+        } cases[] = {
+            {Scenario::below_floor, "below floor", SessionError::storage, 1, false},
+            {Scenario::unknown_space, "unknown free space", SessionError::io, 1, false},
+            {Scenario::shrinking_space, "space shrinks between checks", SessionError::storage, 2, false},
+            {Scenario::rename_error, "rename returns EIO", SessionError::io, 2, true},
+            {Scenario::tight_space, "room only if the old file goes first", SessionError::storage, 1, false},
+            {Scenario::replace, "successful replacement", SessionError::none, 2, true},
+            {Scenario::keep, "protected serial", SessionError::none, 0, false},
+        };
+        constexpr uint64_t MiB = uint64_t(1) << 20, floor = 4 * GiB, cap = 5 * MiB / 2;
+        const SessionFileIdentity id{71, 72};
+        SavedConversation older;
+        older.live.ids = {1, 2, 3};
+        older.live.gdn.assign(MiB, 7);
+        older.cvec = true;
+        SavedConversation grown = older;
+        grown.live.ids.push_back(4);
+        grown.live.gdn.assign(MiB, 8);
+        for (const auto& test : cases) {
+            auto expect = [&](bool ok, const char* what) {
+                check(ok, (std::string(test.name) + ": " + what).c_str());
+            };
+            const auto path = root / "replacement-floor" / test.name;
+            const bool succeeds = test.scenario == Scenario::replace;
+            std::string error;
+            ConversationSpill spill;
+            uint64_t old_serial = 0, new_serial = 0;
+            const bool seeded = spill.open(path, cap, error, nullptr, &id) && spill.persistent() &&
+                                spill.put(older, id, error, &old_serial) && spill.size() == 1;
+            expect(seeded, "seed one persistent snapshot");
+            if (!seeded) continue;
+            const auto old_file = spill.entry(0).file;
+            const uint64_t old_bytes = spill.bytes();
+            int probes = 0;
+            bool began = false, reached_rename = false, old_exists_at_rename = false;
+            SessionWriteOptions opts;
+            opts.min_free_bytes = floor;
+            opts.free_space = [&](const std::string&, uint64_t& out) {
+                ++probes;
+                out = floor + 10 * MiB;
+                if (test.scenario == Scenario::below_floor ||
+                    (test.scenario == Scenario::shrinking_space && probes > 1)) out = floor - 2 * MiB;
+                if (test.scenario == Scenario::tight_space)
+                    out = floor + 3 * MiB / 2 + (fs::exists(old_file) ? 0 : old_bytes);
+                return test.scenario != Scenario::unknown_space;
+            };
+            opts.progress = [&](uint64_t, uint64_t) { began = true; };
+            opts.fault = [&](const char* step) {
+                if (std::string(step) != "rename") return 0;
+                reached_rename = true;
+                old_exists_at_rename = fs::exists(old_file);
+                return test.scenario == Scenario::rename_error || test.scenario == Scenario::tight_space ? EIO : 0;
+            };
+            const uint64_t keep = test.scenario == Scenario::keep ? old_serial : 0;
+            SessionError kind = SessionError::none;
+            const bool wrote = spill.put(grown, id, error, &new_serial, opts, &kind, keep);
+            expect(wrote == succeeds && kind == test.error, "write result and error kind");
+            expect(probes == test.probes && began == test.reaches_rename && reached_rename == test.reaches_rename,
+                   "reaches the expected free-space checks and write stage");
+            if (test.reaches_rename) expect(old_exists_at_rename, "old snapshot still exists at rename");
+            expect(spill.size() == 1 && spill.holds(old_serial) == !succeeds && (new_serial != 0) == succeeds,
+                   "retains exactly the expected serial");
+            expect(spill.budget().reserved == 0 && !spill.budget().over(), "releases its reservation");
+            if (!succeeds && spill.holds(old_serial)) {
+                // A stale replacement mark would let this write through the cap with the kept entry.
+                opts.free_space = [](const std::string&, uint64_t& out) { out = floor + 10 * MiB; return true; };
+                opts.progress = {};
+                opts.fault = {};
+                expect(!spill.put(grown, id, error, nullptr, opts, &kind, old_serial) && kind == SessionError::none,
+                       "the retained entry counts against the budget");
+            }
+            spill.close();
+            size_t adopted = 0;
+            SavedConversation restored;
+            const SavedConversation& expected = succeeds ? grown : older;
+            expect(spill.open(path, cap, error, nullptr, &id, &adopted) && adopted == 1 &&
+                   spill.take_serial(succeeds ? new_serial : old_serial, id, {}, restored, error) &&
+                   restored.live.ids == expected.live.ids && restored.live.gdn == expected.live.gdn &&
+                   restored.cvec == expected.cvec, "reopens and restores the serial, tokens and full payload");
+        }
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
