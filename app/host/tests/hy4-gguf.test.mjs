@@ -1,10 +1,12 @@
 // Hy4.1-Flash GGUF builds (AngelSlim/Hy4.1-flash-GGUF) in the app across all 4 GPU vendors (CUDA, HIP, Metal, SYCL):
 // IQ2_CH, IQ2_AH, Q4_K_M, 30x512 SWA ring KV (1.70 GiB FP16 / <1.0 GiB Q8_0 @ 128K), DFly2.1, --vision-mode cpu|gpu.
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { setTimeout } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import {
@@ -16,6 +18,7 @@ import {
 } from '../server/hy4.mjs';
 import { checkRunConfig } from '../server/run-config-check.mjs';
 import { validateNativeSettings } from '../server/native-settings.mjs';
+import { createNativeControl } from '../server/native-control.mjs';
 
 const root = join(import.meta.dirname, '..');
 const bundle = async entry => {
@@ -160,11 +163,93 @@ test('the host sets up a GGUF build with the engine step, no Qwen draft plan, an
   assert.match(control, /\(!isHy4Family\(args\.family\)\|\|isHy4GgufModel\(args\.model\)\)&&!isInklingFamily/);
   assert.match(control, /args\.contextChosen===true\?\{\}:\{context:undefined\}/);
   assert.match(control, /isHy4Gguf\(readJson\(configFile\)\)\)return null/);
-  const off = control.match(/isHy4Gguf\(cfg\)&&hy4GgufDraftingOff\(cfg\)&&Array\.isArray\(cfg\.args\)\)\{([^}]+)\}/);
-  assert.ok(off);
-  assert.match(off[1], /cfg\.args=withoutHy4GgufDrafting\(cfg\.args\)/);
-  assert.match(off[1], /cfg\[USER_KEY\]=withoutHy4GgufDrafting\(cfg\[USER_KEY\]\)/);
   assert.match(src('server/native-settings.mjs'), /arch==='hy4flash'\|\|arch==='hy4-flash'/);
+});
+
+test('Hy4 GGUF Load filters the launch profile only when drafting is off', async t => {
+  for (const drafter of ['dfly', 'dfly2.1']) {
+    for (const gpu of [[0, 1], [1, 0]]) {
+      for (const drafting of ['off', drafter]) {
+        await t.test(`${drafter}, drafting ${drafting}, GPUs ${gpu.join(',')}`, async t => {
+          const dir = mkdtempSync(join(tmpdir(), 'strata-hy4-load-'));
+          const install = join(dir, 'install');
+          const data = join(dir, 'host');
+          mkdirSync(install);
+          mkdirSync(data);
+          t.after(() => rmSync(dir, { recursive: true, force: true }));
+          const previousInstall = process.env.STRATA_INSTALL_DIR;
+          process.env.STRATA_INSTALL_DIR = install;
+          t.after(() => {
+            if (previousInstall === undefined) delete process.env.STRATA_INSTALL_DIR;
+            else process.env.STRATA_INSTALL_DIR = previousInstall;
+          });
+
+          const model = 'hy4-flash-iq2_ch';
+          const configPath = join(install, 'strata-hy4.json');
+          const main = join(install, 'Hy4.1-flash-IQ2_CH.gguf');
+          const draft = join(install, 'drafter.gguf');
+          writeFileSync(main, 'fixture');
+          writeFileSync(draft, 'fixture');
+          const baseArgs = ['--native', main, '--context', '8192'];
+          const draftArgs = ['--draft', drafter, '--draft-model', draft, '--draft-max', '5'];
+          const windowArgs = ['--draft-window', 'fixed'];
+          const reuseArgs = ['--session-reuse', '1'];
+          const config = {
+            exe: 'component:strata-engine', arch: 'hy4-flash', backend: 'cuda',
+            tokenizer: join(install, 'tok'), model_name: model, port: 8095, parallel: 1,
+            args: [...baseArgs, ...draftArgs, ...windowArgs, ...reuseArgs], args_written: [...baseArgs, ...draftArgs],
+            user_args: [...windowArgs, ...reuseArgs], drafting, mtp: false, gpu, gpu_order: 'as_given',
+          };
+          writeFileSync(configPath, JSON.stringify(config));
+
+          const launches = [];
+          const control = {
+            control: { dir: join(dir, 'control') }, version: '0.2.44',
+            async installedModels() {
+              return { install_dir: install, models: [{ id: model, name: model, source_config: configPath,
+                context_tokens: 8192, backend: 'cuda', component_status: 'present', missing: [], issue_codes: [] }] };
+            },
+            async engine() {
+              return { usable: true, backend: 'cuda', components_dir: join(dir, 'components'),
+                engine: { version: '0.1.96', backend: 'cuda', exe: join(dir, 'strata.exe'), root: dir } };
+            },
+            async saveProfile(_name, file) { launches.push(JSON.parse(readFileSync(file, 'utf8'))); return {}; },
+            async start() { return { ok: true, state: 'ready' }; },
+            async stop() { return { ok: true }; },
+          };
+          const native = createNativeControl({
+            control, directory: data,
+            hardwareProbe: () => [0, 1].map(index => ({ index, usable: true, vendor: 'nvidia', vram_gb: 24 })),
+            fetcher: async () => Response.json({ status: 'ok' }),
+            spawnProcess: () => { throw new Error('this fixture uses Control to start'); },
+          });
+          try {
+            await native.refresh(true);
+            const { id } = native.operation('load', { model, vision: 'no' });
+            let job;
+            for (let i = 0; i < 300; i++) {
+              job = native.state().jobs.find(job => job.id === id);
+              if (job && job.state !== 'running') break;
+              await setTimeout(10);
+            }
+            assert.equal(job?.state, 'done', job?.error);
+            assert.equal(launches.length, 1);
+            const [launch] = launches;
+            const expectedUser = drafting === 'off' ? reuseArgs : [...windowArgs, ...reuseArgs];
+            const expectedDraft = drafting === 'off' ? [] : draftArgs;
+            assert.deepEqual(launch.args, [...baseArgs, ...expectedDraft, ...expectedUser], 'launch args');
+            assert.deepEqual(launch.user_args, expectedUser, 'launch user_args');
+            assert.deepEqual(launch.gpu, gpu, 'device order');
+            const saved = JSON.parse(readFileSync(configPath, 'utf8'));
+            assert.deepEqual(saved.args, config.args, 'saved args');
+            assert.deepEqual(saved.user_args, config.user_args, 'saved user choices');
+          } finally {
+            await native.close();
+          }
+        });
+      }
+    }
+  }
 });
 
 test('the Models page exposes SWA ring KV choices, Image encoder device selector, and RAM warning for Hy4.1 GGUF', () => {
