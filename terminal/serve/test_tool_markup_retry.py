@@ -351,6 +351,36 @@ class ServerRetry(unittest.TestCase):
         self.assertEqual([c["function"]["name"] for c in choice["message"]["tool_calls"]], ["read"])
         self.assertEqual(len(self.engine.prompts), 2)
 
+    def test_stop_spanning_prose_and_the_entire_rejected_call(self):
+        # The rejected opener is inside the stop buffer, after one character of prose.
+        suffix = "." + call("psh", command="example")
+        cases = [
+            ("unmatched", suffix + "X", 4000, "Checking.", "tool_calls", ["read"], 2),
+            ("matched", suffix, 4000, "Checking", "stop", [], 1),
+            ("insufficient retry budget", suffix + "X", 330, "Checking" + suffix, "stop", [], 1),
+        ]
+        for mode in ("json", "sse"):
+            for case, stop, max_tokens, text, finish, names, passes in cases:
+                with self.subTest(mode=mode, case=case):
+                    self.start(["</think>Checking" + suffix, call("read", file_path="a.txt")])
+                    self.svc.family = "qwen4"
+                    body = self.chat(stream=mode == "sse", stop=[stop], max_tokens=max_tokens)
+                    if mode == "sse":
+                        choices = [c for line in body.splitlines() if line.startswith("data: {")
+                                   for c in json.loads(line[6:])["choices"]]
+                        parts = [c["delta"] for c in choices]
+                    else:
+                        choices = body["choices"]
+                        parts = [choices[0]["message"]]
+                    self.assertEqual("".join(p.get("content") or "" for p in parts), text)
+                    self.assertEqual(choices[-1]["finish_reason"], finish)
+                    functions = [t["function"] for p in parts for t in p.get("tool_calls", [])]
+                    self.assertEqual([f["name"] for f in functions if f.get("name")], names)
+                    if names:
+                        arguments = "".join(f.get("arguments") or "" for f in functions)
+                        self.assertEqual(json.loads(arguments), {"file_path": "a.txt"})
+                    self.assertEqual(len(self.engine.prompts), passes)
+
     def test_streamed_markup_never_reaches_the_client_when_the_retry_calls(self):
         self.start(["</think>\n\nChecking.\n" + call("Bash", command="ls"), call("pwsh", command="ls")])
         raw = self.chat(stream=True)
