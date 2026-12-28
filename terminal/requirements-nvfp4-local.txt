@@ -6,5 +6,6 @@
 # torch==2.9.1" there (#3474); from Python 3.14 on, 2.14.1 (+cpu wheels cp310-cp315 on Linux and Windows). Older Pythons keep 2.9.1.
 torch==2.9.1; python_version < "3.14"
 torch==2.14.1; python_version >= "3.14"
-transformers==4.57.6
-safetensors==0.7.0
+# Only the optional FP4-Local conversion needs Python 3.11 or newer.
+transformers==5.27.1
+safetensors==0.8.0

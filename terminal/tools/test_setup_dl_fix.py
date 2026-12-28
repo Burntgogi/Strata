@@ -125,6 +125,7 @@ class Fp4LocalPackages(unittest.TestCase):
         self.assertEqual(sorted({p.split("==")[0] for p in pkgs}), sorted(setup.NVFP4_LOCAL_MODULES))
         self.assertTrue(all("==" in p for p in pkgs), pkgs)
 
+    @mock.patch.object(sys, "version_info", (3, 11))
     def test_missing_packages_are_installed_once_with_the_pins(self):
         calls = []
         with mock.patch("importlib.util.find_spec", lambda name: None), mock.patch.object(setup, "CONTROL", False), \
@@ -135,10 +136,29 @@ class Fp4LocalPackages(unittest.TestCase):
         self.assertEqual(calls[0][0], setup.nvfp4_local_packages())
         self.assertEqual(bool(calls[0][1]), not setup.WIN)               # the CPU wheel index only on Linux
 
-    def test_nothing_is_installed_when_they_are_there(self):
+    @mock.patch("importlib.metadata.version", return_value="5.25.0")
+    def test_nothing_is_installed_when_they_are_there(self, version):
         with mock.patch("importlib.util.find_spec", lambda name: object()), \
                 mock.patch.object(setup, "pip_install", side_effect=AssertionError("pip ran")):
             setup.ensure_nvfp4_local_packages()
+
+    def test_unsupported_conversion_python_stops_before_install(self):
+        with mock.patch.object(sys, "version_info", (3, 10)), mock.patch("importlib.util.find_spec", return_value=None), \
+                mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "pip_install") as install:
+            with self.assertRaises(SystemExit):
+                setup.ensure_nvfp4_local_packages()
+            install.assert_not_called()
+
+    @mock.patch.object(sys, "version_info", (3, 11))
+    def test_existing_unsafe_transformers_requires_upgrade(self):
+        import nvfp4_local_pack as pack
+        with mock.patch("importlib.util.find_spec", return_value=object()), mock.patch.object(setup, "CONTROL", False), \
+                mock.patch("importlib.metadata.version", return_value="4.57.6"), mock.patch.object(setup, "pip_install") as install:
+            setup.ensure_nvfp4_local_packages()
+            install.assert_called_once()
+            self.assertIn("transformers==5.27.1", install.call_args.args[0])
+            with self.assertRaisesRegex(SystemExit, "transformers"):
+                pack.require_packages()
 
     def test_the_app_says_so_instead_of_installing(self):
         with mock.patch("importlib.util.find_spec", lambda name: None), mock.patch.object(setup, "CONTROL", True), \

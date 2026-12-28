@@ -4931,12 +4931,22 @@ def ensure_nvfp4_local_packages() -> None:
     (the runtime requirements do not have them: nothing else in setup needs them).  Installed only for a prepare that runs; what is
     already there is kept.  The app does not ship them (hundreds of MB): it says so and points at the source installer."""
     import importlib.util
+    from importlib import metadata
     missing = [m for m in NVFP4_LOCAL_MODULES if importlib.util.find_spec(m) is None]
     if not missing:
-        return
+        try:
+            installed = metadata.version("transformers")
+            match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[+]\S+)?", installed)
+            if match and tuple(map(int, match.groups())) >= (5, 25, 0):
+                return
+        except metadata.PackageNotFoundError:
+            pass
     if CONTROL:
         fail("preparing NVIDIA's FP4-Local checkpoint needs PyTorch and transformers, which the app does not include",
              "install this model from the source download (START-HERE.bat --setup on Windows, ./setup.sh --setup on Linux), or pick another version in the app")
+    if sys.version_info < (3, 11):
+        fail("FP4-Local conversion requires Python 3.11 or newer",
+             "run the conversion with Python 3.11+ or choose another model format")
     pkgs = nvfp4_local_packages()
     if not pkgs:
         fail("requirements-nvfp4-local.txt is missing", "update Strata, or run: python -m pip install torch transformers safetensors")

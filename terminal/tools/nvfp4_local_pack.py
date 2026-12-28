@@ -53,6 +53,17 @@ MARKS = ("ple-nvfp4.gguf.done", "dense.gguf.done", "pack.done", "draft.done")
 def require_packages() -> None:
     import importlib.util
     missing = [m for m in NEEDED_PACKAGES if importlib.util.find_spec(m) is None]
+    if not missing:
+        from importlib import metadata
+        import re
+        try:
+            version = metadata.version("transformers")
+        except metadata.PackageNotFoundError:
+            version = ""
+        match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[+]\S+)?", version)
+        if not match or tuple(map(int, match.groups())) < (5, 25, 0):
+            sys.exit("FP4-Local conversion requires transformers >= 5.25.0. "
+                     "Use Python 3.11+ and install requirements-nvfp4-local.txt.")
     if missing:
         req = HERE.parent / "requirements-nvfp4-local.txt"
         sys.exit("tools/nvfp4_local_pack.py needs the Python package%s %s, which %s not installed for %s.\n"
