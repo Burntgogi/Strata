@@ -85,6 +85,39 @@ int main() {
         CHECK(!d.load_best(ids, {pic(10, 6, 0xBB)}, out, n, note));
         CHECK(!d.load_best(ids, {}, out, n, note));
     }
+    // A background write pauses before commit. A synchronous save uses the same tokens with a different picture.
+    {
+        fs::remove_all(root);
+        ink2::ConvDisk d;
+        CHECK(d.open(root.string(), 32u << 20, ID, err));
+        const auto prefix = seq(1, 320), next = seq(1, 321);
+        const std::vector<ink2::PicSpan> a{pic(20, 32, 7)}, b{pic(20, 32, 8)};
+        const auto big = blob((4u << 20) + 137, 1), small = blob(4095, 2);
+        auto pending = d.prepare_save(prefix, a, big.size(), err);
+        CHECK(pending.ok);
+        CHECK(d.write_planned_unlocked(pending, prefix, a, big.data(), big.size(), err));
+        CHECK(!fs::exists(pending.final_path));
+        CHECK(d.save(prefix, b, small.data(), small.size(), err));
+        CHECK(!d.commit_save(pending, prefix, a, err));
+        CHECK(!fs::exists(pending.tmp_path));
+        CHECK(!d.load_best(next, a, out, n, note));
+        CHECK(d.load_best(next, b, out, n, note) && n == 320 && out == small);
+
+        // A failed rename must leave both the previous file and its metadata intact.
+        auto missing = d.prepare_save(prefix, a, big.size(), err);
+        CHECK(missing.ok && missing.tmp_path != pending.tmp_path);
+        CHECK(!d.commit_save(missing, prefix, a, err));
+        CHECK(d.load_best(next, b, out, n, note) && out == small);
+        ink2::ConvDisk reopened;
+        CHECK(reopened.open(root.string(), 32u << 20, ID, err));
+        CHECK(!reopened.load_best(next, a, out, n, note));
+        CHECK(reopened.load_best(next, b, out, n, note) && out == small);
+
+        // Even a valid replacement file must not be returned for a stale picture index.
+        CHECK(reopened.save(prefix, a, big.data(), big.size(), err));
+        CHECK(!d.load_best(next, b, out, n, note));
+        CHECK(reopened.load_best(next, a, out, n, note) && out == big);
+    }
     // cap and LRU: three files of about 4 KiB under a 10 KiB cap; the one used last survives
     {
         fs::remove_all(root);
@@ -175,7 +208,7 @@ int main() {
         auto plan = d.prepare_save(seq(10, 320), {pic(5, 8, 0x77)}, big.size(), err);
         CHECK(plan.ok);
         CHECK(ink2::ConvDisk::write_planned_unlocked(plan, seq(10, 320), {pic(5, 8, 0x77)}, big.data(), big.size(), err));
-        d.commit_save(plan, seq(10, 320), {pic(5, 8, 0x77)});
+        CHECK(d.commit_save(plan, seq(10, 320), {pic(5, 8, 0x77)}, err));
         CHECK(d.count() == 1);
         auto ids = seq(10, 320); ids.push_back(9999);
         CHECK(d.load_best(ids, {pic(5, 8, 0x77)}, out, n, note) && n == 320 && out == big);

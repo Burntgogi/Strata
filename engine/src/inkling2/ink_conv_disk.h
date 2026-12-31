@@ -52,6 +52,7 @@ public:
         std::vector<int32_t> tokens;
         std::vector<PicSpan> pics;
         uint64_t bytes = 0;      // size of the file
+        uint64_t generation = 0; // save order, independent of later LRU hits
         uint64_t stamp = 0;      // last use: larger = newer
     };
 
@@ -96,6 +97,7 @@ public:
         std::string identity;
         uint64_t id_hash = 0;
         uint64_t need = 0;
+        uint64_t generation = 0;
     };
 
     /// Phase 1 (caller-synchronized): check cap, make room for `need`, and return file paths for an unlocked write.
@@ -108,7 +110,8 @@ public:
         char name[64];
         std::snprintf(name, sizeof name, "conv-%016llx.inc", static_cast<unsigned long long>(key));
         plan.final_path = fs::path(dir_) / name;
-        plan.tmp_path = fs::path(dir_) / (std::string(name) + ".tmp");
+        plan.generation = ++clock_;
+        plan.tmp_path = fs::path(dir_) / (std::string(name) + "." + std::to_string(plan.generation) + ".tmp");
         plan.identity = identity_;
         plan.id_hash = id_hash_;
         make_room(plan.need, plan.final_path, tokens, pics);
@@ -116,7 +119,7 @@ public:
         return plan;
     }
 
-    /// Phase 2 (UNLOCKED): write header + payload via 4 MiB aligned O_DIRECT (falling back cleanly to buffered I/O) and atomically rename.
+    /// Phase 2 (UNLOCKED): write header + payload via 4 MiB aligned O_DIRECT (falling back cleanly to buffered I/O) to this plan's private temporary file.
     static bool write_planned_unlocked(const SavePlan& plan, const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics,
                                        const void* payload, size_t payload_bytes, std::string& err) {
         namespace fs = std::filesystem;
@@ -129,17 +132,25 @@ public:
             err = "write failed (disk full?)";
             return false;
         }
-        fs::rename(plan.tmp_path, plan.final_path, ec);
-        if (ec) { fs::remove(plan.tmp_path, ec); err = "cannot rename the cache file"; return false; }
         return true;
     }
 
-    /// Phase 3 (caller-synchronized): register published file, supersede shorter turns of the same chat, and enforce cap.
-    void commit_save(const SavePlan& plan, const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics) {
+    /// Phase 3 (caller-synchronized): publish the file and its index entry together, then enforce the cap.
+    bool commit_save(const SavePlan& plan, const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics, std::string& err) {
         namespace fs = std::filesystem;
         std::error_code ec;
+        for (const auto& current : entries_) {
+            if (current.path == plan.final_path && current.generation > plan.generation) {
+                fs::remove(plan.tmp_path, ec);
+                err = "superseded by a newer conversation save";
+                return false;
+            }
+        }
+        fs::rename(plan.tmp_path, plan.final_path, ec);
+        if (ec) { fs::remove(plan.tmp_path, ec); err = "cannot rename the cache file"; return false; }
         for (size_t i = 0; i < entries_.size(); ++i) if (entries_[i].path == plan.final_path) { entries_.erase(entries_.begin() + static_cast<long>(i)); break; }
         Entry e;
+        e.generation = plan.generation;
         e.path = plan.final_path; e.tokens = tokens; e.pics = pics;
         e.bytes = static_cast<uint64_t>(fs::file_size(plan.final_path, ec));
         if (ec) e.bytes = plan.need;
@@ -156,14 +167,14 @@ public:
             ++superseded_;
         }
         evict_to(cap_);
+        return true;
     }
 
     /// Writes one conversation. False (nothing written) when the file alone would not fit the cap. An older file with the same prefix is replaced.
     bool save(const std::vector<int32_t>& tokens, const std::vector<PicSpan>& pics, const void* payload, size_t payload_bytes, std::string& err) {
         SavePlan plan = prepare_save(tokens, pics, payload_bytes, err);
         if (!plan.ok || !write_planned_unlocked(plan, tokens, pics, payload, payload_bytes, err)) return false;
-        commit_save(plan, tokens, pics);
-        return true;
+        return commit_save(plan, tokens, pics, err);
     }
 
     /// The longest stored conversation whose tokens are a prefix of `ids` (shorter than ids) and whose pictures match the request's. Returns its payload and prefix length.
@@ -212,6 +223,12 @@ public:
             if (!read_header(e.path, chk, &pl)) {
                 note = "dropped a damaged conversation file " + e.path.filename().string();
                 std::error_code ec; fs::remove(e.path, ec); entries_.erase(entries_.begin() + best); ++dropped_;
+                continue;
+            }
+            if (chk.tokens != e.tokens || chk.pics != e.pics) {
+                note = "discarded a stale conversation index entry " + e.path.filename().string();
+                entries_.erase(entries_.begin() + best);
+                ++dropped_;
                 continue;
             }
             payload = std::move(pl);
