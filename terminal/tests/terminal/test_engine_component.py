@@ -300,6 +300,49 @@ class Where(unittest.TestCase):
                 self.assertEqual(len(calls), 2)                             # expired: probed again
 
 
+    def test_disk_cache_reprobes_after_invalid_record(self):
+        import json
+
+        cases = (
+            ("string result", "xy", 0),
+            ("object result", {"hip": 0, "test": 1}, 0),
+            ("unrecognized backend", ["bogus", "test"], 0),
+            ("non-string reason", ["hip", 1], 0),
+            ("future timestamp", ["hip", "test"], -1),
+            ("expired timestamp", ["hip", "test"], ec._BACKEND_DISK_TTL_S),
+            ("malformed timestamp", ["hip", "test"], None),
+        )
+        self.addCleanup(ec._BACKEND_CACHE.clear)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(ec, "host_platform", return_value="linux-x86_64"), \
+                mock.patch.object(ec.time, "time", return_value=200_000), \
+                mock.patch.object(ec, "_detect_backend_probes", return_value=("cuda", "probe")) as probe:
+            env = {"STRATA_COMPONENTS_DIR": tmp}
+            ec._BACKEND_CACHE.clear()
+            self.assertEqual(ec.detect_backend(env), ("cuda", "probe"))
+            path = Path(tmp) / ".backend-cache.json"
+            original = json.loads(path.read_text(encoding="utf-8"))
+            for name, result, age in cases:
+                with self.subTest(name=name):
+                    timestamp = "unknown" if age is None else 200_000 - age
+                    path.write_text(json.dumps(dict(original, result=result, ts=timestamp)), encoding="utf-8")
+                    ec._BACKEND_CACHE.clear()
+                    probe.reset_mock()
+                    self.assertEqual(ec.detect_backend(env), ("cuda", "probe"))
+                    probe.assert_called_once_with()
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8")), original)
+
+            for backend, age in (("hip", 0), (None, ec._BACKEND_DISK_TTL_S - 1)):
+                with self.subTest(backend=backend, age=age):
+                    saved = dict(original, result=[backend, "stored"], ts=200_000 - age)
+                    path.write_text(json.dumps(saved), encoding="utf-8")
+                    ec._BACKEND_CACHE.clear()
+                    probe.reset_mock()
+                    self.assertEqual(ec.detect_backend(env), (backend, "stored"))
+                    probe.assert_not_called()
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8")), saved)
+
+
 class WindowsAmd(unittest.TestCase):
     """Windows PCs with an AMD card and no HIP SDK / nvidia-smi: the display adapters decide the engine."""
     def setUp(self):
