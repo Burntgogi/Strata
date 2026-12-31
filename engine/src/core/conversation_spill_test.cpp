@@ -620,6 +620,16 @@ int main() {
             const auto e = sp.find(m.serial);
             check(e && e->live.ids == std::vector<int32_t>({2, 3, 4}), "found by its serial");
             SavedConversation back;
+            // Q4-73 (#8357): default temporary tier also keeps entry + file intact when RAM refuses the read
+            {
+                SessionReadLimits tight;
+                tight.admit = [](uint64_t, std::string& w) { w = "short"; return false; };
+                bool ram_short = false;
+                std::string te;
+                check(!sp.take_serial(m.serial, id, tight, back, te, &ram_short) && ram_short && back.live.ids.empty(),
+                      "temporary tier RAM refusal: no read, reported as short of RAM");
+                check(sp.find(m.serial).has_value() && sp.size() == 6, "temporary tier RAM refusal: entry stays");
+            }
             check(sp.take_serial(m.serial, id, {}, back, err) && back.live.gdn == std::vector<uint8_t>(1 << 18, 2) &&
                   !sp.find(m.serial) && sp.size() == 5, "taken by its serial, byte for byte; it leaves the list");
             check(!sp.take_serial(m.serial, id, {}, back, err) && !sp.drop_serial(m.serial), "a gone serial: nothing");
@@ -968,6 +978,23 @@ int main() {
             check(threw && one.size() == 1 && !one.entry(0).leaving && one.budget().reserved == 0, "replace: an exception leaves nothing promised");
             wo.progress = {};
         }
+        {   // the same on the default temporary tier, full with the older entry
+            ConversationSpill tmp;
+            check(tmp.open(croot / "tmp", 5 * MiB / 2, e) && !tmp.persistent() && tmp.put(older, id, e), "temporary: a tier for one");
+            bool there = false, past = false;
+            SessionWriteOptions w;
+            w.progress = [&](uint64_t, uint64_t) { there = tmp.best(prompt, {}, true).tokens == 5; past = tmp.budget().over(); };
+            w.fault = [](const char* step) { return std::string(step) == "rename" ? EIO : 0; };
+            check(!tmp.put(grown, id, e, nullptr, w) && there && past && tmp.size() == 1 && tmp.budget().reserved == 0 && !tmp.budget().over(),
+                  "temporary: a failed write leaves the older entry, and the tier is under its cap again");
+            SavedConversation back;
+            check(tmp.take(0, id, {}, back, e) && back.live.ids == older.live.ids && back.live.gdn == older.live.gdn &&
+                      back.checkpoints.size() == older.checkpoints.size() && tmp.put(older, id, e), "temporary: it reads back in full");
+            w.fault = {};
+            there = past = false;
+            check(tmp.put(grown, id, e, nullptr, w) && there && past && tmp.size() == 1 && !tmp.budget().over() && tmp.take(0, id, {}, back, e) &&
+                      back.live.ids == grown.live.ids, "temporary: past its cap only for the write, then the grown one alone");
+        }
         {   // the disk and the older entry: there until the grown one is, where the disk has room for both
             const fs::path at = croot / "disk";
             ConversationSpill t;
@@ -994,18 +1021,25 @@ int main() {
             check(t.put(grown, id, e, nullptr, w) && !there && t.size() == 2 && t.best(prompt, {}, true).tokens == 4,
                   "disk: room for one: the older one goes first, no other entry, and the write succeeds");
             check(again(), "disk: again");
-            room = 0;
-            check(t.can_put(t.states(grown), need, e) && t.put(grown, id, e, nullptr, w) && !there && t.size() == 2,
-                  "disk: too little even for one: the older one goes first and the write decides, never a refusal");
-            check(again(), "disk: again");
-            readable = false;
-            check(t.can_put(t.states(grown), need, e) && t.put(grown, id, e, nullptr, w) && !there && t.size() == 2,
-                  "disk: free space unknown: the older one goes first, never a refusal");
-            readable = true;
-            check(again(), "disk: again");
+            room = file;
             w.fault = [](const char* step) { return std::string(step) == "file_flush" ? ENOSPC : 0; };
             check(!t.put(grown, id, e, nullptr, w) && t.size() == 1 && t.best(prompt, {}, true).tokens == 0 && t.budget().reserved == 0,
                   "disk: it went first and the write fails: both are gone, as before");
+            for (const bool known : {true, false}) {   // deleting it would not make the room, or nobody knows: it stays, the write decides
+                readable = known;
+                room = 0;
+                check(again(), "disk: again");
+                there = false;
+                check(t.can_put(t.states(grown), need, e) && !t.put(grown, id, e, nullptr, w) && there && t.size() == 2 &&
+                          t.best(prompt, {}, true).tokens == 5 && t.budget().reserved == 0,
+                      "disk: too little even without it, or free space unknown: a failed write leaves the older one");
+                w.fault = {};
+                check(t.put(grown, id, e, nullptr, w) && there && t.size() == 2 && t.best(prompt, {}, true).tokens == 4,
+                      "disk: ...and never a refusal: a write that succeeds replaces it");
+                w.fault = [](const char* step) { return std::string(step) == "file_flush" ? ENOSPC : 0; };
+            }
+            readable = true;
+            for (size_t k = t.size(); k-- > 0;) if (t.entry(k).live.ids[0] == 1) t.drop(k);
             // a second write while the first one is under way
             check(t.put(older, id, e) && t.put(img({700, 1}, {}), id, e) && t.size() == 3, "disk: the older copy and one more");
             bool nested = false, both = false, first_gone = false, kept_older = false;
@@ -1016,10 +1050,9 @@ int main() {
             w.progress = [&](uint64_t, uint64_t) {
                 if (nested) return;
                 nested = true;
-                room = file + tables;   // enough for one more, but not beside the write under way
+                room = 2 * file - MiB / 2;   // enough for one more, but beside the write under way only without what it replaces
                 std::string e2;
                 both = t.put(img({700, 1, 2}, {}), id, e2, nullptr, in) && first_gone && t.best(prompt, {}, true).tokens == 5;
-                room = file;
                 both = both && t.put(twin, id, e2, nullptr, in2) && kept_older && t.size() == 3;
             };
             room = UINT64_MAX / 2;
@@ -1073,11 +1106,11 @@ int main() {
             int probes;
             bool reaches_rename;
         } cases[] = {
-            {Scenario::below_floor, "below floor", SessionError::storage, 1, false},
+            {Scenario::below_floor, "below floor", SessionError::storage, 2, false},
             {Scenario::unknown_space, "unknown free space", SessionError::io, 1, false},
             {Scenario::shrinking_space, "space shrinks between checks", SessionError::storage, 2, false},
             {Scenario::rename_error, "rename returns EIO", SessionError::io, 2, true},
-            {Scenario::tight_space, "room only if the old file goes first", SessionError::storage, 1, false},
+            {Scenario::tight_space, "room only if the old file goes first", SessionError::none, 3, true},
             {Scenario::replace, "successful replacement", SessionError::none, 2, true},
             {Scenario::keep, "protected serial", SessionError::none, 0, false},
         };
@@ -1095,7 +1128,8 @@ int main() {
                 check(ok, (std::string(test.name) + ": " + what).c_str());
             };
             const auto path = root / "replacement-floor" / test.name;
-            const bool succeeds = test.scenario == Scenario::replace;
+            const bool early_eviction = test.scenario == Scenario::tight_space;
+            const bool succeeds = test.scenario == Scenario::replace || early_eviction;
             std::string error;
             ConversationSpill spill;
             uint64_t old_serial = 0, new_serial = 0;
@@ -1123,7 +1157,7 @@ int main() {
                 if (std::string(step) != "rename") return 0;
                 reached_rename = true;
                 old_exists_at_rename = fs::exists(old_file);
-                return test.scenario == Scenario::rename_error || test.scenario == Scenario::tight_space ? EIO : 0;
+                return test.scenario == Scenario::rename_error ? EIO : 0;
             };
             const uint64_t keep = test.scenario == Scenario::keep ? old_serial : 0;
             SessionError kind = SessionError::none;
@@ -1131,13 +1165,14 @@ int main() {
             expect(wrote == succeeds && kind == test.error, "write result and error kind");
             expect(probes == test.probes && began == test.reaches_rename && reached_rename == test.reaches_rename,
                    "reaches the expected free-space checks and write stage");
-            if (test.reaches_rename) expect(old_exists_at_rename, "old snapshot still exists at rename");
+            if (test.reaches_rename)
+                expect(old_exists_at_rename == !early_eviction, "old snapshot state at rename");
             expect(spill.size() == 1 && spill.holds(old_serial) == !succeeds && (new_serial != 0) == succeeds,
                    "retains exactly the expected serial");
             expect(spill.budget().reserved == 0 && !spill.budget().over(), "releases its reservation");
             if (!succeeds && spill.holds(old_serial)) {
                 // A stale replacement mark would let this write through the cap with the kept entry.
-                opts.free_space = [](const std::string&, uint64_t& out) { out = floor + 10 * MiB; return true; };
+                opts.free_space = [=](const std::string&, uint64_t& out) { out = floor + 10 * MiB; return true; };
                 opts.progress = {};
                 opts.fault = {};
                 expect(!spill.put(grown, id, error, nullptr, opts, &kind, old_serial) && kind == SessionError::none,
