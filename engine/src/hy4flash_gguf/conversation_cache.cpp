@@ -333,16 +333,27 @@ void ConversationCache::enqueue_bg_urgent(
     Session3TierManager::DeferredSpillList& evicts,
     std::pair<uint64_t, std::shared_ptr<const SessionPayload>>* direct_spill) {
     if (evicts.empty() && (direct_spill == nullptr || !direct_spill->second)) return;
-    {
-        std::lock_guard<std::mutex> lk(bg_mu_);
-        for (auto& ev : evicts) {
-            bg_urgent_.push_back(BgSsdJob{std::move(ev.second), ev.first, /*is_evict=*/true});
-        }
-        if (direct_spill != nullptr && direct_spill->second) {
-            bg_urgent_.push_back(BgSsdJob{std::move(direct_spill->second), direct_spill->first, /*is_evict=*/false});
-        }
+    // Wait without tier_mu_: the worker needs it to finish these writes. One
+    // oversized spill may run alone, including when the RAM tier is disabled.
+    const std::size_t budget = tier_.ram_budget_bytes();
+    auto enqueue = [&](std::shared_ptr<const SessionPayload>& payload, uint64_t id, bool is_evict) {
+        const std::size_t bytes = payload->memory_bytes();
+        std::unique_lock<std::mutex> lk(bg_mu_);
+        bg_cv_.wait(lk, [&] {
+            return urgent_ssd_write_fits(bg_urgent_bytes_, bytes, budget);
+        });
+        bg_urgent_.push_back(BgSsdJob{payload, id, is_evict, bytes});
+        bg_urgent_bytes_ += bytes;
+        payload.reset();
+        lk.unlock();
+        bg_cv_.notify_all();
+    };
+    for (auto& ev : evicts) {
+        enqueue(ev.second, ev.first, true);
     }
-    bg_cv_.notify_all();
+    if (direct_spill != nullptr && direct_spill->second) {
+        enqueue(direct_spill->second, direct_spill->first, false);
+    }
 }
 
 void ConversationCache::bg_worker_loop() {
@@ -404,8 +415,11 @@ void ConversationCache::bg_worker_loop() {
                 std::fprintf(stderr, "hy4-flash async session save failed: %s\n", e.what());
             }
         }
+        const std::size_t urgent_bytes = job->urgent_bytes;
+        job.reset();
         {
             std::lock_guard<std::mutex> lk(bg_mu_);
+            bg_urgent_bytes_ -= urgent_bytes;
             bg_busy_ = false;
         }
         bg_cv_.notify_all();

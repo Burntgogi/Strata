@@ -858,9 +858,21 @@ void test_zero_copy_shared_and_deferred_evict_rescue() {
           "ZCopy: SSD->RAM promotion shares exact shared_ptr with 0 byte copy and bit-exact payload");
 }
 
+void test_urgent_ssd_write_budget() {
+    using strata::hy4_flash::urgent_ssd_write_fits;
+    check(urgent_ssd_write_fits(128, 64, 192), "urgent SSD: exact remaining budget fits");
+    check(!urgent_ssd_write_fits(128, 65, 192), "urgent SSD: active write counts against budget");
+    check(!urgent_ssd_write_fits(128, 256, 192), "urgent SSD: oversize write waits");
+    check(urgent_ssd_write_fits(0, 256, 192), "urgent SSD: oversize write proceeds alone");
+    check(!urgent_ssd_write_fits(256, 1, 192), "urgent SSD: smaller write waits behind oversize write");
+    check(urgent_ssd_write_fits(0, 256, 0), "urgent SSD: disk-only direct spill proceeds");
+    check(!urgent_ssd_write_fits(256, 256, 0), "urgent SSD: disk-only direct spills are serialized");
+}
+
 }  // namespace
 
 int main() {
+    test_urgent_ssd_write_budget();
     test_32_session_cascade_and_cross_restart();
     test_subagent_protection_and_oversized_direct_spill();
     test_vision_image_spans_and_distinct_same_token_images();

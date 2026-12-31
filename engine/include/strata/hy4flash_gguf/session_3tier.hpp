@@ -34,6 +34,13 @@
 
 namespace strata::hy4_flash {
 
+// Count queued and active urgent writes against the same budget. Let one
+// oversized job make progress alone, even when the RAM tier is disabled.
+inline bool urgent_ssd_write_fits(std::size_t outstanding, std::size_t bytes, std::size_t budget) noexcept {
+    return outstanding == 0 || (bytes <= budget && outstanding <= budget - bytes);
+}
+
+
 /// Resolve a safe out-of-the-box default spill directory respecting sandbox env vars (`STRATA_HOME`,
 /// `STRATA_DATA_DIR`, `LOCALAPPDATA`, `XDG_STATE_HOME`, `HOME`, or `temp_directory_path`).
 inline std::string default_session_cache_dir() {

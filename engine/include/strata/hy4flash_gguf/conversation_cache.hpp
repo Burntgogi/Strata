@@ -127,6 +127,7 @@ private:
         std::shared_ptr<const SessionPayload> payload;
         uint64_t inflight_id = 0;
         bool is_evict = false;
+        std::size_t urgent_bytes = 0;
     };
 
     void enqueue_bg_urgent(Session3TierManager::DeferredSpillList& evicts,
@@ -136,6 +137,7 @@ private:
     std::mutex bg_mu_;
     std::condition_variable bg_cv_;
     std::deque<BgSsdJob> bg_urgent_;
+    std::size_t bg_urgent_bytes_ = 0;  // queued and active urgent write payloads
     std::optional<BgSsdJob> bg_pending_;
     std::chrono::steady_clock::time_point bg_due_{};
     bool bg_flush_now_ = false;
