@@ -8933,20 +8933,23 @@ class Service:
         # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
         # same FIFO as the requests.
         encoded = None
+        # Counts consume only token lengths. Release their paths after encoding, even on
+        # a miss or cancellation, while respecting concurrent readers that still need them.
+        retain = getattr(self.vision, "retain_cache", contextlib.nullcontext) if count_only else contextlib.nullcontext
         # A cached CPU image count only needs the rows already in the reader cache. It can answer while the engine
-        # is generating, without touching the encoder process or its cache files. Keep the cache lock across the
+        # is generating, without starting the encoder process. Keep the cache lock across the
         # lookup and read so an engine turn cannot evict a path between them. New images and every generation request
         # retain the FIFO turn, which also protects generation's temporary embedding inputs from cache eviction.
         if count_only and not getattr(self.vision, "requires_engine_turn", True):
             lock = getattr(self.vision, "lock", None)
             cached = getattr(self.vision, "all_cached", None)
             if lock is not None and cached is not None:
-                with lock:
+                with lock, retain():
                     if cached(images):
                         encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
                                    else [self.vision.encode(src) for src in images])
         if encoded is None:
-            with self._turn(cancel):
+            with self._turn(cancel), retain():
                 if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
                     self._vision_up()
                 try:

@@ -1,6 +1,7 @@
 """vision.cache_mib: encoded pictures survive a server restart.  The real Vision against an in-memory ENC pipe.
     python -m unittest serve.test_vision_disk_cache -v
 """
+from concurrent.futures import ThreadPoolExecutor
 import os
 import struct
 import tempfile
@@ -138,6 +139,39 @@ class DiskCacheTest(unittest.TestCase):
         for i in range(70):
             self.assertTrue(Path(v.encode(picture(i))[0]).is_file())
         self.assertEqual((pipe.calls, len(v.cache), len(list(v.dir.glob("*.sve")))), (0, 64, 64))
+
+    def count_images(self, v, count):
+        tok = server.ByteTokenizer()
+        svc = server.Service(server.MockEngine(tok, "ok", max_context=131072), tok,
+                             server.ChatTemplate(Path(__file__).with_name("chat_template.jinja")), vision=v)
+        ids = [tok.encode(marker, parse_special=True)[0] for marker in (server.VISION_START, server.IMAGE_PAD)]
+        with mock.patch.object(v, "load", side_effect=lambda src: picture(int(src))):
+            expanded, _ = svc.expand_image_tokens(list(map(str, range(count))), ids * count, count_only=True)
+        self.assertEqual(len(expanded), count * (1 + TOKENS))
+
+    def test_cached_count_trims_after_the_last_reader(self):
+        writer, _ = self.vision()
+        writer.encode_all([picture(i) for i in range(70)])
+        for retained in (False, True):
+            with self.subTest(retained=retained):
+                v, pipe = self.vision(running=False)
+                v.requires_engine_turn = False
+                if retained:
+                    with v.retain_cache(), ThreadPoolExecutor(max_workers=1) as pool:
+                        self.assertTrue(v.all_cached([picture(0)]))
+                        first = v.encode(picture(0))[0]
+                        pool.submit(self.count_images, v, 70).result(timeout=30)
+                        self.assertEqual(first.read_bytes(), sve(picture(0)))
+                        self.assertEqual(len(v.cache), 70)
+                else:
+                    self.count_images(v, 70)
+                self.assertEqual((pipe.calls, len(v.cache), len(list(v.dir.glob("*.sve")))), (0, 64, 64))
+
+    def test_count_on_a_miss_trims_without_disk_cache(self):
+        v, pipe = self.vision(budget=0)
+        v.requires_engine_turn = False
+        self.count_images(v, 70)
+        self.assertEqual((pipe.calls, len(v.cache), len(list(v.dir.glob("*.sve")))), (70, 64, 64))
 
     def test_a_disk_that_cannot_be_written_costs_only_the_cache(self):
         v, pipe = self.vision()
