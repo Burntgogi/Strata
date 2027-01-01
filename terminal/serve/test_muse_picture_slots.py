@@ -50,7 +50,7 @@ class GiveWay(unittest.TestCase):
         e, request = engine_without_process(3), threading.Event()
         e.wait_lens[:] = [[100, 0.0, True, None, request, False]]
         self.assertTrue(e._shorter_waiting(3000))
-        request._strata_runs_alone = True
+        request._strata_exclusive_image = True
         self.assertFalse(e._shorter_waiting(3000))
 
 
