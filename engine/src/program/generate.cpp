@@ -19728,6 +19728,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_Q4_LITE)
         bool banked_pf_borrow = false;
         int64_t banked_pf_min_keep = 128;
+        // A loan can include empty slabs. Keep its original size across OOM retries.
+        int64_t banked_restore_bytes = 0;
         std::vector<std::pair<int32_t, int32_t>> banked_lent;
         if (pf_borrow && d_res != nullptr && xcache.slots() > 0 && xcache.banked() &&
             !multi_gpu && stages.empty() && !o.prefill_head_alias && !peer.valid() && !nib::any_on()) {
@@ -26489,6 +26491,14 @@ int main(int argc, char** argv) {
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
                 const int64_t mapped = cd.c->mapped_bytes();
+#if defined(STRATA_Q4_LITE)
+                // An explicit resize takes ownership of any still-unmapped prompt slots.
+                if (cd.c == &xcache && banked_restore_bytes > 0) {
+                    vram_evicted.insert(vram_evicted.end(), banked_lent.begin(), banked_lent.end());
+                    banked_lent.clear();
+                    banked_restore_bytes = 0;
+                }
+#endif
                 if ((int64_t) fb < want_free) {
                     const int64_t floor_slots = std::min<int64_t>(cd.c->full_slots(),
                         g_lend_keep + (cd.part != nullptr && cd.part->first >= 0 ? part_slots(*cd.part, 256) : 0));
@@ -35105,19 +35115,21 @@ int main(int argc, char** argv) {
             static const bool refill_serial = ::strata::program::RuntimeConfig::value("STRATA_REFILL_SERIAL") != nullptr;
             auto refill = [&](std::string& e) -> bool {
 #if defined(STRATA_Q4_LITE)
-                if (banked_pf_borrow && (!banked_lent.empty() || sp.chunk() > 0)) {
+                if (banked_pf_borrow && (banked_restore_bytes > 0 || sp.chunk() > 0)) {
                     const auto t_rf = Clock::now();
                     if (sp.chunk() > 0) {
                         if (!sp.idle(e)) return false;
                         sp.reset();
                         (void) cudaGetLastError();
                     }
-                    if (!banked_lent.empty()) {
+                    if (banked_restore_bytes > 0) {
                         std::string gerr;
-                        const bool grew = xcache.grow(xcache.full_bytes(), gerr);
+                        const bool grew = xcache.grow(banked_restore_bytes, gerr);
+                        size_t restored = 0;
                         const int64_t live = xcache.slots();
                         for (const auto& [i, slot] : banked_lent) {
-                            if (slot < 0 || slot >= live) continue;
+                            // Adaptive promotion may have brought this expert back during a partial grow.
+                            if (slot < 0 || slot >= live || host_res[(size_t) i] >= 0) continue;
                             const int64_t ll = (int64_t) i / g.n_expert, ee = (int64_t) i % g.n_expert;
                             const uint8_t* b = srcp->blob_stable(ll, ee);
 #if defined(STRATA_HAVE_Q4S)
@@ -35130,11 +35142,13 @@ int main(int argc, char** argv) {
                                 return false;
                             if (!refill_blocking()) srcp->note_async_read(b, nullptr);
                             host_res[(size_t) i] = slot;
+                            ++restored;
                         }
                         if (!xcache.sync_queued(e)) return false;
 #if defined(_WIN32)
                         for (const auto& [i, slot] : banked_lent)
-                            srcp->release(i / g.n_expert, i % g.n_expert);
+                            if (slot >= 0 && slot < live && host_res[(size_t) i] == slot)
+                                srcp->release(i / g.n_expert, i % g.n_expert);
 #endif
                         drive.d.cache_slot_off = xcache.device_slot_offsets();
                         res_upload();
@@ -35144,11 +35158,13 @@ int main(int argc, char** argv) {
                         }
                         if (trace) {
                             std::fprintf(stderr, "strata trace: banked refilled %zu slots in %.1f ms\n",
-                                         banked_lent.size(),
+                                         restored,
                                          std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
                             std::fflush(stderr);
                         }
-                        banked_lent.clear();
+                        banked_lent.erase(std::remove_if(banked_lent.begin(), banked_lent.end(),
+                            [live](const auto& entry) { return entry.second < live; }), banked_lent.end());
+                        if (grew) banked_restore_bytes = 0;
                     }
                     return true;
                 }
@@ -35221,7 +35237,7 @@ int main(int argc, char** argv) {
                         seg_lend = sp.chunk();
                         return true;
                     }
-                    if (sp.chunk() > 0 || !banked_lent.empty()) {
+                    if (sp.chunk() > 0 || banked_restore_bytes > 0) {
                         if (!refill(e)) return false;
                     }
                     static constexpr int64_t kBankedStep[] = {16384, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 512, 256};
@@ -35235,7 +35251,9 @@ int main(int argc, char** argv) {
                             const int64_t need_free = need - (int64_t) fb;
                             const int64_t keep_b = xcache.banked_keep_bytes_for_free(need_free, banked_pf_min_keep);
                             if (keep_b < xcache.mapped_bytes()) {
+                                const int64_t before = xcache.mapped_bytes();
                                 if (!xcache.shrink(keep_b, e)) return false;
+                                if (banked_restore_bytes == 0) banked_restore_bytes = before;
                                 const int64_t live = xcache.slots();
                                 for (int64_t l = 0; l < g.n_layers; ++l) {
                                     for (int64_t ex = 0; ex < g.n_expert; ++ex) {
