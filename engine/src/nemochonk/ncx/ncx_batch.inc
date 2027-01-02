@@ -98,10 +98,10 @@ struct NcxBatch {
         s.active = false;
         s.last_used = ++lru_clock;
         --running;
-        if (!s.cache || std::strcmp(reason, "cancel") == 0 || std::strcmp(reason, "context_memory") == 0)
-            discard(i);
         const uint64_t dh = e.slot_exp_hits[i];
         const uint64_t dl = e.slot_exp_lookups[i];
+        if (!s.cache || std::strcmp(reason, "cancel") == 0 || std::strcmp(reason, "context_memory") == 0)
+            discard(i);
         e.slot_exp_hits[i] = 0;
         e.slot_exp_lookups[i] = 0;
         if (dl > 0)
