@@ -110,6 +110,10 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 OFF_KWARGS = {"reasoning_effort": "low", "enable_thinking": False}
 # What closes the reasoning channel and opens the answer channel when its budget is spent.
 WRAP_UP = EOM + _START + LEAD + "user" + MSG
+TEXT_RETRY = (EOT + START_TOK + "user" + MSG + "No tools. Give only the final answer in plain text."
+              + EOT + _START + LEAD + "user" + MSG)
+# A plain answer needs no tool envelope. Leave room for a short result even at a 128-token cap.
+TEXT_RETRY_MIN_ROOM = 16
 WRAP_UP_SHORT = EOM + LEAD + "user" + MSG
 # With tools offered, let the model pick its own tool recipient instead of forcing to=user (#11349, #12535).
 WRAP_UP_TOOLS = EOM + _START + LEAD
@@ -775,6 +779,8 @@ class MuseDialect:
         self._tool_channel_prose_chars = 0
         self._tool_channel_md_cleared = False
         self.unread_tool_channel_chars = 0
+        self.suppressed_call = False
+        self.suppressed_answer = ""
 
     def _reset_content_state(self) -> None:
         self._in_fence = False
@@ -1437,6 +1443,12 @@ class MuseDialect:
             self._pending_calls_close, self._pending_ws = True, ""
         if not calls_in(block, self._call_type_arg(), allow_unclosed=False):
             self._emit_content(out, block, kind="literal")
+        else:
+            self.suppressed_call = True
+            # Only compare against visible text. Never turn a tool argument into an answer.
+            for _, _, key, value, closed in _scan(block):
+                if closed and key == "answer" and value.strip():
+                    self.suppressed_answer = value.strip()
         return True
 
     def _unfinished_call(self, block: str) -> bool:

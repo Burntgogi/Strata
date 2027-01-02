@@ -4740,6 +4740,11 @@ class MuseOutputParser(JsonOutputParser):
     def unread_tool_channel_chars(self) -> int:
         return self._dialect.unread_tool_channel_chars
 
+    def missing_suppressed_answer(self, visible: str) -> bool:
+        """An empty reply, or an explicit answer absent from the prose around the call."""
+        return self._dialect.suppressed_call and (
+            not visible.strip() or self._dialect.suppressed_answer not in visible)
+
     @property
     def clean(self) -> bool:
         """A safe place to close the reasoning channel: nothing held, and either between channels or inside

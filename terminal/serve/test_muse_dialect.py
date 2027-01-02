@@ -1130,6 +1130,47 @@ class ToolChoiceNoneTest(unittest.TestCase):
                 ev += (p.feed_token(end, is_special=True) if end else []) + p.finish(reason)
                 self.assertEqual("".join(e.text for e in ev if e.kind == "content"), want, step)
 
+    def replay(self, first, second="837", *, retry=True, room=512, cancelled=False):
+        import threading
+        from serve import server
+
+        tok = server.ByteTokenizer()
+        eng = server.MockEngine(tok, "unused")
+        eng.muse_engine = True
+        eng.scripts = [tok.encode(s, parse_special=True) + [0]
+                       for s in (" to=user" + MSG + first, second)]
+        template = type("Template", (), {"source": "{{ prompt }} to={{ role }}" + MSG + "<atem:function_calls>"})()
+        svc = server.Service(eng, tok, template, model_name="muse-glimmer")
+        svc.tool_markup_retry = retry
+        svc.stop_ids = {0}   # one synthetic stop token for ByteTokenizer
+        cancel = threading.Event()
+        if cancelled:
+            cancel.set()
+        events = list(svc.run([ord("x")], True, None, room, {}, cancel, parse_tools=False))
+        visible = [e for k, e in events if k == "event"]
+        self.assertFalse(any(e.kind.startswith("tool") for e in visible))
+        self.done = next(e for k, e in events if k == "done")
+        return "".join(e.text for e in visible if e.kind == "content"), eng.turns
+
+    def test_retry_missing_answer_only_once(self):
+        self.assertEqual(self.replay(self.CALL), ("837", 2))
+        self.assertNotIn("unread_tool_markup", self.done)
+        self.assertEqual(self.replay("Calculating." + self.CALL), ("Calculating.\n837", 2))
+        self.assertEqual(self.replay("Calculating." + self.CALL, "\n837"), ("Calculating.\n837", 2))
+        self.assertEqual(self.replay(self.CALL, self.CALL), ("", 2))
+        self.assertEqual(self.done["unread_tool_markup"], {"reason": "suppressed_call", "chars": 0})
+        self.assertEqual(self.replay("Calculating." + self.CALL, ""), ("Calculating.", 2))
+        self.assertEqual(self.done["unread_tool_markup"]["reason"], "suppressed_call")
+
+    def test_no_retry_when_already_answered_or_ineligible(self):
+        self.assertEqual(self.replay("837" + self.CALL), ("837", 1))
+        self.assertEqual(self.replay(self.CALL + "837"), ("837", 1))
+        self.assertEqual(self.replay("Done." + self.CALL.replace('name="answer"', 'name="path"')), ("Done.", 1))
+        self.assertEqual(self.replay(self.CALL, retry=False), ("", 1))
+        self.assertEqual(self.replay(self.CALL, room=len(self.CALL) + 48), ("", 1))
+        self.assertEqual(self.done["unread_tool_markup"]["reason"], "suppressed_call")
+        self.assertEqual(self.replay(self.CALL, cancelled=True)[0], "")
+
     def test_an_answer_keeps_its_text_and_loses_the_call(self):
         for body, want in (
             ("31 * 27 = 837" + self.CALL, "31 * 27 = 837"),                      # Burntgogi's case

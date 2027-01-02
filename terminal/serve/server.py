@@ -371,7 +371,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     openai_collect,
 )
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
-                            Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
+                            Hy4OutputParser, InklingOutputParser, JsonOutputParser, MuseOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             safe_json_dumps, sanitize_json_value,
                             forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages, require_messages,
@@ -9934,11 +9934,21 @@ class Service:
         hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4", "nemochonk")
                                    and issubclass(self.parser_cls, OutputParser)))
         parser_done, markup_retried, budget_wrapped = False, None, False
+        separate_retry = False
+        muse_retry_start = None
 
         def cut(evs):
             """The events with the answer's text cut at a stop string (OpenAI stop, Anthropic stop_sequences), then
             through the tool-markup hold (a).  A finished call's written values are kept for its return in the
             history (frontend.WrittenCalls)."""
+            nonlocal separate_retry
+            if separate_retry:
+                for ev in evs:
+                    if ev.kind == "content" and ev.text:
+                        if not ev.text[0].isspace():
+                            evs = [Event("content", "\n"), *evs]
+                        separate_retry = False
+                        break
             for ev in evs:
                 if ev.kind == "tool_call" and ev.call is not None:
                     WRITTEN_CALLS.remember(ev.call)
@@ -10510,6 +10520,31 @@ class Service:
                             # tokens, a tag held back) or the reasoning count is short: on from the live session
                             prompt = prompt + seg
                             continue
+                        # Muse can write a complete call as ordinary text even with tool_choice=none.
+                        # The dialect hid it. Give a missing answer one text-only turn, never a tool turn.
+                        if (not parse_tools and isinstance(parser, MuseOutputParser) and self.tool_markup_retry
+                                and markup_retried is None and finish == "stop" and not (wrap or opens or note)
+                                and not (cancel.is_set() or repeated or looped or emb or stops)
+                                and (sampling or {}).get(constrain.KEY) is None
+                                and parser.missing_suppressed_answer(hold.reply_text())):
+                            for ev in cut(parser.finish("stop")):
+                                yield "event", ev
+                            parser_done = True
+                            visible = hold.reply_text()
+                            extra = self.tok.encode(muse_dialect.TEXT_RETRY, parse_special=True)
+                            if (parser.missing_suppressed_answer(visible) and not cancel.is_set()
+                                    and max_new - n - len(extra) >= muse_dialect.TEXT_RETRY_MIN_ROOM):
+                                markup_retried = {"reason": "suppressed_call"}
+                                muse_retry_start = len(visible)
+                                separate_retry = bool(visible and not visible[-1].isspace())
+                                max_new -= len(extra)
+                                prompt = prompt + seg + extra
+                                parser = self.parser_cls(thinking=False, tools=None, stream_tools=True,
+                                                         recover=False, declared_only=True, parse_tools=False)
+                                parser.feed(muse_dialect.LEAD + "user" + muse_dialect.MSG)
+                                detok, tail, ltail = Detokenizer(self.tok), "", ""
+                                parser_done, budget, finish = False, None, "length"
+                                continue
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
                                 and not cancel.is_set() and not repeated and not looped
                                 and parser.state != "reasoning" and not getattr(parser, "reasoning_now", False)
@@ -10920,6 +10955,11 @@ class Service:
             done["rejected_tool_calls"] = rejected
         if markup_retried is not None:
             done["tool_markup_retry"] = markup_retried
+        if (not parse_tools and isinstance(parser, MuseOutputParser) and finish != "cancel"
+                and (parser.missing_suppressed_answer(hold.reply_text())
+                     or (muse_retry_start is not None and not hold.reply_text()[muse_retry_start:].strip()))):
+            # No room, retry disabled or a second suppressed call. No call data goes to the client.
+            done["unread_tool_markup"] = {"reason": "suppressed_call", "chars": 0}
         if declared:
             # strata_unread_tool_markup (GUI-C-1116 reads it): the reply the client got ends in tool-call markup that is
             # no call and is not one of strata_rejected_tool_calls' (a declared name's block that does not read, a cut one)
